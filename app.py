@@ -1,11 +1,11 @@
 """Convert Olympus cellSens slides into pyramided RGB ``ArrayDataset``s.
 
-The input is a zip of ``Image_N.vsi`` + ``_Image_N_/``. The ``.vsi`` (read by Bio-Formats,
-metadata only) gives each ETS its name, pixel size, true extent, stage position, objective
-and camera. Pixels are read natively: the SIS/ETS header, its tile table, and Pillow for
-the JPEG tiles. Only level 0 is read; the pyramid is rebuilt, never taken from the
-scanner's own. Every image is cropped, calibrated and placed at its stage position in one
-micrometer space, and all are staged in one scene, finest on top.
+The input is a zip of ``Image_N.vsi`` + ``_Image_N_/``. The ``.vsi`` (see :mod:`vsi`)
+gives each ETS its name, pixel size, true extent, stage position, objective and camera.
+Pixels are read natively: the SIS/ETS header, its tile table, and Pillow for the JPEG
+tiles. The pyramid is the scanner's own levels, each tile decoded once. Every image is
+cropped, calibrated and placed at its stage position in one micrometer space, and all
+are staged in one scene, finest on top.
 
 Only what has been seen is read: 8-bit, RGB, JPEG-tiled, no z/channel/time coordinate.
 Anything else (a cellSens label blob, a 16-bit fluorescence ETS) is refused.
@@ -29,10 +29,7 @@ from typing import Annotated, Any
 
 import numpy as np
 import xarray as xr
-
 from arkitekt import App, DescriptorOperator, Requires, Task, run
-from converter_metadata import device, devices, setting, text
-from logos import declare_logos, logo_of
 from mikro import Mikro, build_pyramid, canonical, scales_from, space_3d
 from mikro.api.schema import (
     AcquisitionWindowInput,
@@ -52,8 +49,11 @@ from mikro.api.schema import (
     ValueRelation,
 )
 from mikro.arkitekt.specs import EXTENSION
-from mikro.pyramid import axes_for
-from ome_metadata import find_detector, find_objective, qty, to_micrometer, um
+from mikro.pyramid import Placement, axes_for
+
+from converter_metadata import device, devices, setting, text
+from logos import declare_logos, logo_of
+from vsi import VsiImage, read_vsi
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +331,44 @@ def image_pyramid(
     ]
 
 
+def stored_pyramid(
+    ets: EtsFile, size: tuple[int, int], fd: int, levels: int, scratch: str
+) -> tuple[list[xr.DataArray], list[Placement] | None]:
+    """The scanner's own levels, each cropped to its true extent, and where each sits in
+    level 0's grid; at most `levels` of them, 0 for all.
+
+    Level k is level k-1 halved, rounding up, by a 2x2 mean (it matched our own mean on
+    the cochlea slides within JPEG noise). An ETS with one level gets a built pyramid.
+    """
+    base = level_array(ets, 0, fd).isel(y=slice(0, size[0]), x=slice(0, size[1]))
+    stored = ets.levels()
+    count = min(levels, len(stored)) if levels else len(stored)
+    if count < 2:
+        return image_pyramid(base, levels or auto_levels(base.sizes), "mean", scratch), None
+    if stored[:count] != list(range(count)):
+        raise ValueError(f"{ets.path}: levels {stored} are not consecutive")
+
+    tx, ty, _ = ets.header.tile
+    (h, w), pyramid = size, [base]
+    for level in range(1, count):
+        h, w = -(-h // 2), -(-w // 2)
+        rows, cols = ets.grid(level)
+        if h > rows * ty or w > cols * tx:
+            raise ValueError(f"{ets.path}: level {level} is smaller than {(h, w)}")
+        pyramid.append(level_array(ets, level, fd).isel(y=slice(0, h), x=slice(0, w)))
+    placements: list[Placement] = []
+    for level, array in enumerate(pyramid):
+        factor = float(2**level)
+        spatial = [d in ("y", "x") for d in array.dims]
+        placements.append(
+            (
+                [factor if s else 1.0 for s in spatial],
+                [(factor - 1) / 2 if s else 0.0 for s in spatial],
+            )
+        )
+    return pyramid, placements
+
+
 def finest_within(pyramid: Sequence[xr.DataArray], budget: int) -> xr.DataArray:
     return next((level for level in pyramid if level.nbytes <= budget), pyramid[-1])
 
@@ -451,98 +489,12 @@ def compose_scene(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class VsiImage:
-    """One VSI series: what the ``.vsi`` says of an image whose pixels are an ETS."""
-
-    series: int
-    name: str
-    #: ``(y, x)``: the true extent, inside the ETS tile grid.
-    size: tuple[int, int]
-    #: ``(y, x)`` µm per pixel, or None.
-    pixel_um: tuple[float, float] | None
-    #: ``(y, x)`` stage position of pixel (0, 0) in µm, or None.
-    origin_um: tuple[float, float] | None
-    resolutions: int
-    image: Any
-    objective: Any | None
-    detector: Any | None
-    #: Bio-Formats' original metadata for this series.
-    original: dict[str, str]
-
-
-def _start_bioformats() -> None:
-    """Points scyjava at the image's prewarmed jars (``JGO_CACHE_DIR``) before bffile
-    loads. scyjava derives its cache from ``$HOME`` otherwise; unset, the defaults stand."""
-    cache_dir = os.environ.get("JGO_CACHE_DIR")
-    if cache_dir:
-        import scyjava.config
-
-        scyjava.config.set_cache_dir(cache_dir)
-
-
-def read_vsi(path: str) -> tuple[list[VsiImage], dict[str, str]]:
-    """Every series of `path` and the file's global metadata, through Bio-Formats.
-
-    Metadata only: Bio-Formats never reads a pixel here.
-    """
-    _start_bioformats()
-    import bffile
-
-    with bffile.BioFile(path) as bf:
-        ome = bf.ome_metadata
-        reader = bf._java_reader
-        everywhere = {str(k): str(v) for k, v in bf.global_metadata().items()}
-        instrument = ome.instruments[0] if ome.instruments else None
-        images = []
-        for series, image in enumerate(ome.images):
-            reader.setSeries(series)
-            meta = reader.getSeriesMetadata()
-            original = {str(k): str(meta.get(k)) for k in meta.keySet()}
-            pixels = image.pixels
-            size_um = (
-                to_micrometer(pixels.physical_size_y, pixels.physical_size_y_unit),
-                to_micrometer(pixels.physical_size_x, pixels.physical_size_x_unit),
-            )
-            plane = pixels.planes[0] if pixels.planes else None
-            origin = (
-                (
-                    to_micrometer(plane.position_y, plane.position_y_unit),
-                    to_micrometer(plane.position_x, plane.position_x_unit),
-                )
-                if plane is not None
-                else (None, None)
-            )
-            images.append(
-                VsiImage(
-                    series=series,
-                    name=text(image.name) or f"series {series}",
-                    size=(pixels.size_y, pixels.size_x),
-                    pixel_um=size_um if None not in size_um else None,
-                    origin_um=origin if None not in origin else None,
-                    resolutions=int(reader.getResolutionCount()),
-                    image=image,
-                    objective=find_objective(instrument, image),
-                    detector=(
-                        find_detector(instrument, pixels.channels[0])
-                        if pixels.channels
-                        else None
-                    ),
-                    original=original,
-                )
-            )
-    return images, everywhere
-
-
 def fits(image: VsiImage, ets: EtsFile) -> bool:
-    """Whether `ets` holds `image`: its level-0 grid is the image padded by less than a
-    tile, and it has as many levels as the series has resolutions."""
+    """Whether `ets` holds `image`: its level-0 grid is the image padded by less than a tile."""
     rows, cols = ets.grid(0)
     tx, ty, _ = ets.header.tile
     pad_y, pad_x = rows * ty - image.size[0], cols * tx - image.size[1]
-    return (
-        0 <= pad_y < ty and 0 <= pad_x < tx and len(ets.levels()) == image.resolutions
-    )
+    return 0 <= pad_y < ty and 0 <= pad_x < tx
 
 
 def match_stacks(
@@ -550,8 +502,7 @@ def match_stacks(
 ) -> dict[int, EtsFile]:
     """Series index → its ETS, where exactly one stack fits and no other series claims it.
 
-    Bio-Formats lists every ETS as used by every series, so the match is made on
-    geometry rather than on the order of the stack folders.
+    The ``.vsi`` does not name an image's stack folder, so the match is made on geometry.
     """
     candidates = {
         image.series: [ets for ets in stacks if fits(image, ets)] for image in images
@@ -590,14 +541,20 @@ def number(value: str | None) -> float | None:
         return None
 
 
+def um(value: float | None) -> str | None:
+    return f"{value:g} um" if value is not None else None
+
+
+def seconds(value: float | None) -> str | None:
+    return f"{value:g} s" if value is not None else None
+
+
 def vsi_window(image: VsiImage) -> AcquisitionWindowInput | None:
     """From the image's creation time, which cellSens stamps when the scan starts,
     for its scanning time."""
-    start = image.image.acquisition_date
+    start = image.acquired
     if start is None:
         return None
-    if start.tzinfo is None:  # cellSens records it as "Creation time (UTC)"
-        start = start.replace(tzinfo=datetime.UTC)
     seconds = number(image.original.get("Scanning Time (seconds)"))
     end = start + datetime.timedelta(seconds=seconds) if seconds else None
     return AcquisitionWindowInput(start=start, end=end)
@@ -609,12 +566,6 @@ def vsi_optikit(
     """The scanner's state for one image: the run, objective, camera, and every device
     the VSI lists."""
     o = image.original
-    pixels = image.image.pixels
-    plane = pixels.planes[0] if pixels.planes else None
-    channel = pixels.channels[0] if pixels.channels else None
-    detector_settings = getattr(channel, "detector_settings", None)
-    objective, detector = image.objective, image.detector
-
     stage = None
     if image.origin_um is not None:
         stage = StageStateInput(
@@ -648,27 +599,18 @@ def vsi_optikit(
                 setting("author", string=text(everywhere.get("Document Author #1"))),
                 setting("size-y", number=float(image.size[0])),
                 setting("size-x", number=float(image.size[1])),
-                setting("physical-size-y", quantity=um(pixels.physical_size_y, pixels.physical_size_y_unit)),
-                setting("physical-size-x", quantity=um(pixels.physical_size_x, pixels.physical_size_x_unit)),
-                setting(
-                    "scanning-time",
-                    quantity=qty(number(o.get("Scanning Time (seconds)")), None, "s"),
-                ),
+                setting("physical-size-y", quantity=um(image.pixel_um and image.pixel_um[0])),
+                setting("physical-size-x", quantity=um(image.pixel_um and image.pixel_um[1])),
+                setting("scanning-time", quantity=seconds(number(o.get("Scanning Time (seconds)")))),
                 setting("snapshot-count", number=number(o.get("Snapshot Count"))),
             ),
             device(
                 "objective",
                 "objective",
-                setting("model", string=text(getattr(objective, "model", None))),
-                setting("magnification", number=getattr(objective, "nominal_magnification", None)),
-                setting("numerical-aperture", number=getattr(objective, "lens_na", None)),
-                setting(
-                    "working-distance",
-                    quantity=um(
-                        getattr(objective, "working_distance", None),
-                        getattr(objective, "working_distance_unit", None),
-                    ),
-                ),
+                setting("model", string=text(image.objective)),
+                setting("magnification", number=image.magnification),
+                setting("numerical-aperture", number=image.numerical_aperture),
+                setting("working-distance", quantity=um(image.working_distance_um)),
                 setting(
                     "tv-adapter-magnification",
                     number=number(o.get("Microscope TV Adapter Magnification")),
@@ -677,20 +619,15 @@ def vsi_optikit(
             device(
                 "camera",
                 "detector",
-                setting("manufacturer", string=text(getattr(detector, "manufacturer", None))),
-                setting("model", string=text(getattr(detector, "model", None))),
-                setting("serial-number", string=text(getattr(detector, "serial_number", None))),
-                setting("gain", number=getattr(detector_settings, "gain", None)),
-                setting("binning", string=text(getattr(detector_settings, "binning", None))),
+                setting("manufacturer", string=text(image.camera_manufacturer)),
+                setting("model", string=text(image.camera_model)),
+                setting("serial-number", string=text(image.camera_serial)),
+                setting("gain", number=image.gain),
+                setting("binning", string=text(image.binning)),
                 setting(
                     "bit-depth", number=number(o.get("Microscope Camera Actual Bit Depth"))
                 ),
-                setting(
-                    "exposure-time",
-                    quantity=qty(plane.exposure_time, plane.exposure_time_unit, "s")
-                    if plane is not None
-                    else None,
-                ),
+                setting("exposure-time", quantity=seconds(image.exposure_s)),
             ),
             *hardware,
         ),
@@ -714,7 +651,6 @@ def convert_vsi_image(
     everywhere: dict[str, str],
     world: Any,
     levels: int,
-    method: str,
     scratch: str,
     with_preview: bool,
 ) -> Converted:
@@ -723,10 +659,7 @@ def convert_vsi_image(
     stack = os.path.relpath(ets.path, os.path.dirname(vsi_path))
     fd = os.open(ets.path, os.O_RDONLY)
     try:
-        data = level_array(ets, 0, fd).isel(
-            y=slice(0, image.size[0]), x=slice(0, image.size[1])
-        )
-        pyramid = image_pyramid(data, levels or auto_levels(data.sizes), method, scratch)
+        pyramid, placements = stored_pyramid(ets, image.size, fd, levels, scratch)
 
         record = {
             "format": "olympus-vsi",
@@ -742,9 +675,9 @@ def convert_vsi_image(
         }
         dataset = mikro.create_array_dataset(
             data=pyramid[0],
-            scales=scales_from(pyramid, method),
+            scales=scales_from(pyramid, "mean", placements=placements),
             name=f"{os.path.splitext(vsi_name)[0]} - {image.name}",
-            axes=axes_for(data, long_names=AXIS_LONG_NAMES),
+            axes=axes_for(pyramid[0], long_names=AXIS_LONG_NAMES),
             anchors=[
                 CoordinateAnchorInput(
                     axis_anchors=(),
@@ -788,7 +721,6 @@ def convert_vsi(
     vsi_path: str,
     task: Task,
     levels: int,
-    method: str,
     stage_scene: bool,
     world_name: str,
     snapshot: bool,
@@ -825,7 +757,7 @@ def convert_vsi(
             entries.append(
                 convert_vsi_image(
                     mikro, file, vsi_path, image, matched[image.series], everywhere,
-                    world, levels, method, scratch, snapshot and stage_scene,
+                    world, levels, scratch, snapshot and stage_scene,
                 )
             )
         except Exception:  # one image must not cost the others
@@ -894,12 +826,14 @@ def convert_vsi_archive_to_datasets(
     mikro: Mikro,
     task: Task,
     levels: int = 0,
-    method: str = "mean",
     stage_scene: bool = True,
     world_name: str = "",
     snapshot: bool = True,
 ) -> list[ArrayDataset]:
-    """Every ``.vsi`` in the archive, each with the ``_<name>_`` folder beside it."""
+    """Every ``.vsi`` in the archive, each with the ``_<name>_`` folder beside it.
+
+    `levels` caps the pyramid at that many of the scanner's levels; 0 keeps them all.
+    """
     assert file.store, "No file provided"
     task.progress(0, "Downloading archive")
     with file.as_path() as path:
@@ -921,7 +855,7 @@ def convert_vsi_archive_to_datasets(
         datasets = []
         for vsi in vsis:
             datasets += convert_vsi(
-                mikro, file, vsi, task, levels, method, stage_scene, world_name,
+                mikro, file, vsi, task, levels, stage_scene, world_name,
                 snapshot, scratch,
             )
     if not datasets:

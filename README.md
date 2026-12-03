@@ -25,20 +25,16 @@ deflate it: the tiles are JPEG already.
 ## The action
 
 **Convert Olympus VSI archive to Datasets** (`convert_vsi_archive_to_datasets`) takes a
-mikro `File` (`.zip`), plus `levels` (0 picks the depth from the size), `method`,
+mikro `File` (`.zip`), plus `levels` (0 keeps every level the scanner stored),
 `stage_scene`, `world_name` and `snapshot`.
 
-Bio-Formats reads the `.vsi` for metadata only: names, pixel size, true extent, stage
-position, objective, camera. The pixels come from the ETS files, read natively. Stacks are
-matched to series by geometry, because Bio-Formats lists every ETS for every series. Each
-image is cropped to its true extent, calibrated and placed at its stage position in one
-micrometer space. All of them share one scene, finest on top. Only 8-bit RGB JPEG ETS
-files are read; anything else (a label blob, a 16-bit fluorescence stack) is skipped.
-
-## Java
-
-As in ome-converter: the image's system JRE, Bio-Formats pinned by `BIOFORMATS_VERSION`
-in the flavour's Dockerfile, jars prewarmed under `/opt/jgo`.
+The `.vsi`'s tag tree is read natively (`vsi.py`, a port of Bio-Formats' CellSensReader):
+names, pixel size, true extent, stage position, objective, camera. No Java. The pixels
+and the pyramid come from the ETS files: the scanner's own levels, each tile decoded once.
+Stacks are matched to images by geometry. Each image is cropped to its true extent,
+calibrated and placed at its stage position in one micrometer space. All of them share
+one scene, finest on top. Only 8-bit RGB JPEG ETS files are read; anything else (a label
+blob, a 16-bit fluorescence stack) is skipped.
 
 ## Developing
 
