@@ -5,10 +5,10 @@ description = "Converts Olympus cellSens slides (.vsi + _Image_N_ in a zip) into
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "arkitekt[all]>=19.4.0",
+    "arkitekt[all]>=19.9.0",
     "dask[array]>=2026.8.0",
     "kanne>=2.6.0",
-    "mikro>=15.6.0",
+    "mikro>=16.2.0",
     "numpy>=2.5.4",
     "pillow>=11.0",
     "xarray>=2026.9.0",
