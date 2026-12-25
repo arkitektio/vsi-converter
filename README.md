@@ -36,6 +36,9 @@ calibrated and placed at its stage position in one micrometer space. All of them
 one scene, finest on top. Only 8-bit RGB JPEG ETS files are read; anything else (a label
 blob, a 16-bit fluorescence stack) is skipped.
 
+The tags themselves are kept with the zip (`setFileMetadata`, `format: "olympus-vsi"`), one
+record per image under `<vsi>:<series>`.
+
 ## Recordings
 
 A dataset says once what it was recorded with and how (`vsi_recording.py`):

@@ -37,7 +37,6 @@ from mikro.api.schema import (
     CoordinateAnchorInput,
     File,
     LabelInput,
-    OmeMetadataInput,
     PlacementValidity,
     PreferredView,
     SourceFileInput,
@@ -567,18 +566,21 @@ def convert_vsi_image(
             "slide": named(slide.tags),
         }
         how = recorded(image)
+        # What the file says of this image is the file's: kept there, and the dataset carries
+        # no copy.
+        series_identifier = f"{vsi_name}:{image.series}"
+        mikro.set_file_metadata(
+            file=file.id,
+            series_identifier=series_identifier,
+            format="olympus-vsi",
+            metadata_string=json.dumps(record),
+        )
         dataset = mikro.create_array_dataset(
             data=pyramid[0],
             scales=scales_from(pyramid, "mean", placements=placements),
             name=f"{os.path.splitext(vsi_name)[0]} - {image.name}",
             axes=axes_for(pyramid[0], long_names=AXIS_LONG_NAMES),
-            anchors=[
-                CoordinateAnchorInput(
-                    axis_anchors=(),
-                    ome_metadata=OmeMetadataInput(metadata_string=json.dumps(record)),
-                ),
-                *channel_anchors(pyramid),
-            ],
+            anchors=channel_anchors(pyramid),
             recorded_with=how.recorded_with,
             recording=how.recording,
             started_at=how.started_at,
@@ -586,7 +588,7 @@ def convert_vsi_image(
             source_files=[
                 SourceFileInput(
                     file=file.id,
-                    series_identifier=f"{vsi_name}:{image.series}",
+                    series_identifier=series_identifier,
                     value_relation=ValueRelation.IDENTICAL,
                 )
             ],
