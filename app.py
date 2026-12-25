@@ -49,6 +49,7 @@ from mikro.pyramid import Placement, axes_for
 
 from logos import declare_logos, logo_of
 from vsi import VsiImage, read_vsi
+from vsi_devices import Slide, named
 from vsi_recording import recorded
 
 logger = logging.getLogger(__name__)
@@ -535,6 +536,7 @@ def convert_vsi_image(
     image: VsiImage,
     ets: EtsFile,
     everywhere: dict[str, str],
+    slide: Slide,
     world: Any,
     levels: int,
     scratch: str,
@@ -558,6 +560,11 @@ def convert_vsi_image(
             "ets_header": ets.header.record(),
             "original": image.original,
             "global": everywhere,
+            # What the flat keys above leave out: which lamp was on, and what each wheel held.
+            "channel": image.channel,
+            "devices": [device.record() for device in image.devices],
+            "focus": image.focus and image.focus.record(slide.focus_points),
+            "slide": named(slide.tags),
         }
         how = recorded(image)
         dataset = mikro.create_array_dataset(
@@ -621,7 +628,7 @@ def convert_vsi(
     if not os.path.isdir(folder):
         raise ValueError(f"{os.path.basename(vsi_path)} has no _{stem}_ folder beside it")
 
-    images, everywhere = read_vsi(vsi_path)
+    images, everywhere, slide = read_vsi(vsi_path)
     stacks = []
     for path in sorted(glob.glob(os.path.join(folder, "*", "*.ets"))):
         if os.path.basename(path).startswith("._"):  # macOS AppleDouble debris
@@ -645,7 +652,7 @@ def convert_vsi(
         try:
             entries.append(
                 convert_vsi_image(
-                    mikro, file, vsi_path, image, matched[image.series], everywhere,
+                    mikro, file, vsi_path, image, matched[image.series], everywhere, slide,
                     world, levels, scratch, snapshot and stage_scene,
                 )
             )

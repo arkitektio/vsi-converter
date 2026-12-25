@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from vsi_devices import Device, FocusMap, Slide, read_slide
 from vsi_tags import TAG_NAMES
 
 # Field types.
@@ -114,6 +115,12 @@ class VsiImage:
     exposure_s: float | None = None
     #: The image's original metadata, keyed as Bio-Formats keys it.
     original: dict[str, str] = field(default_factory=dict)
+    #: What cellSens calls its channel, "BF".
+    channel: str | None = None
+    #: Every device of the scanner, as it stood for this image.
+    devices: tuple[Device, ...] = ()
+    #: Where the stage and the focus were for each of its snapshots.
+    focus: FocusMap | None = None
 
 
 class _Pyramid:
@@ -411,7 +418,7 @@ def _sequence(values: list[str]) -> str:
     return f"({', '.join(values)})" if len(values) > 1 else "".join(values)
 
 
-def _image(series: int, p: _Pyramid, names: list[str | None]) -> VsiImage:
+def _image(series: int, p: _Pyramid, names: list[str | None], slide: Slide) -> VsiImage:
     name = p.name or f"series {series}"
     if name in ("Overview", "Label"):
         name = name.lower()
@@ -423,12 +430,18 @@ def _image(series: int, p: _Pyramid, names: list[str | None]) -> VsiImage:
         return values[camera] if camera is not None and camera < len(values) else None
 
     exposure = (p.exposures or p.other_exposures or [p.default_exposure])[0]
+    said = next(
+        (one for one in slide.images if (one.name, one.acquired) == (p.name, p.acquired)), None
+    )
+    pixel_um = (p.scale[1], p.scale[0]) if p.scale and min(p.scale) > 0 else None
+    origin_um = (p.origin[1], p.origin[0]) if p.origin else None
+    extent_um = pixel_um and (p.height * pixel_um[0], p.width * pixel_um[1])
     return VsiImage(
         series=series,
         name=name,
         size=(p.height, p.width),
-        pixel_um=(p.scale[1], p.scale[0]) if p.scale and min(p.scale) > 0 else None,
-        origin_um=(p.origin[1], p.origin[0]) if p.origin else None,
+        pixel_um=pixel_um,
+        origin_um=origin_um,
         acquired=(
             datetime.datetime.fromtimestamp(p.acquired, datetime.UTC)
             if p.acquired is not None
@@ -447,11 +460,18 @@ def _image(series: int, p: _Pyramid, names: list[str | None]) -> VsiImage:
         binning=f"{p.binning[0]}x{p.binning[1]}" if None not in p.binning else None,
         exposure_s=exposure / 1e6 if exposure is not None else None,
         original=flatten(p.original),
+        channel=said and said.channel,
+        devices=said.devices if said else (),
+        focus=next(
+            (one for one in slide.focus_maps if extent_um and one.covers(origin_um, extent_um)),
+            None,
+        ),
     )
 
 
-def read_vsi(path: str) -> tuple[list[VsiImage], dict[str, str]]:
-    """Every image of `path` that has an extent, and the file's global metadata."""
+def read_vsi(path: str) -> tuple[list[VsiImage], dict[str, str], Slide]:
+    """Every image of `path` that has an extent, the file's global metadata, and what it says
+    of the slide beside that."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:2] not in (b"II", b"MM"):
@@ -460,10 +480,11 @@ def read_vsi(path: str) -> tuple[list[VsiImage], dict[str, str]]:
     reader.pos = 8
     reader.read_tags(False, "")
 
+    slide = read_slide(data)
     names = [p.name for p in reader.pyramids]
     images = [
-        _image(series, p, names)
+        _image(series, p, names, slide)
         for series, p in enumerate(reader.pyramids)
         if p.width and p.height
     ]
-    return images, flatten(reader.global_meta)
+    return images, flatten(reader.global_meta), slide

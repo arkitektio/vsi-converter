@@ -82,7 +82,7 @@ def test_the_vsi_tag_tree_gives_an_image_its_extent_scale_and_stage_position(tmp
         b"II*\0" + struct.pack("<I", 0) + volume(field(PROPERTY_SET, 2000, image_volume))
     )
 
-    [image], _ = read_vsi(str(path))
+    [image], _, _ = read_vsi(str(path))
 
     assert (image.series, image.name, image.size) == (0, "20x_BF", (50, 100))
     assert image.pixel_um == (0.25, 0.5) and image.origin_um == (0.0001, 10.0)

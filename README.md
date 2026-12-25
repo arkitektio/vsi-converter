@@ -40,24 +40,36 @@ blob, a 16-bit fluorescence stack) is skipped.
 
 A dataset says once what it was recorded with and how (`vsi_recording.py`):
 
-- **`recordedWith`** is the way of the light from the sample on the stage through the objective
-  and the TV adapter to the camera, with its serial number. The scanner's model identifies the
-  whole.
-- **`recording`** is a loop over the snapshots the image was put together from, with one read of
-  the camera in it: its exposure, its gain, the gains of its three colours, the binning.
+- **`recordedWith`** is the way of the light: from the lamp that was on, through the condenser and
+  its aperture stop, to the sample on the stage, the objective, the TV adapter and the camera with
+  its serial number. The lamps that were off and the filter wheels are there too, with no light
+  drawn through them. The scanner's model identifies the whole.
+- **`recording`** holds how all of that stood: the lamp's brightness, whether the top lens and the
+  polarizer were swung in, what each filter wheel was at. In it are loops over the rows and
+  columns of snapshots, with where the stage and the focus were for each, and one read of the
+  camera: its exposure, its gains, the binning.
 - **`startedAt`** is the image's creation time (UTC), which cellSens stamps when the scan
   starts, and **`endedAt`** is that plus the scanning time.
 
-Only what the file states is there:
+Where it comes from (`vsi_devices.py`):
 
-- **How the sample was lit is not said.** The `.vsi` lists every lamp, shutter, condenser and
-  filter wheel of the scanner, but not which of them stood in the light. The list is in the
-  image's record, on its anchor, with everything else the file says.
-- **Where the stage stood for each snapshot is not said** either. The file has the position of
-  the image's corner, which is where the dataset is placed.
+- **The devices.** For each image the `.vsi` lists every device as it stood then. Bio-Formats
+  flattens that to `Device Position #3`, the third device that has a position, so which lamp was
+  on cannot be read from its keys. Here each device keeps its own properties. A lamp at position 1
+  was on, one at 0 was off: that is how it is in brightfield scans and label images.
+- **The snapshots.** A scan has a focus map with one cell per snapshot. It gives the grid, and the
+  focus of each. The overview has no map, so it is one loop over its snapshots.
+
+Only what the file states is there, so some things are not:
+
+- **In which order the stage went over the snapshots.** The loops say that they do not know.
+- **What the aperture stop's position is in.** It is given as the number cellSens has.
+- **Which lamp a camera saw when more than one was on.** Then no light is drawn to the sample.
 - **A read gives no rows and columns**, as cellSens stitched the snapshots and keeps none of them.
-- The label has no snapshot count, so its recording is a bare read of the camera: of how many
-  snapshots it was put together is not said.
+- The label has no snapshot count, so of how many it was put together is not said.
+
+All of the device list, the focus points and the slide's own tags are in the image's record, on
+its anchor, with everything else the file says. Tags without a known name are kept by number.
 
 ## Developing
 
