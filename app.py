@@ -5,7 +5,8 @@ gives each ETS its name, pixel size, true extent, stage position, objective and 
 Pixels are read natively: the SIS/ETS header, its tile table, and Pillow for the JPEG
 tiles. The pyramid is the scanner's own levels, each tile decoded once. Every image is
 cropped, calibrated and placed at its stage position in one micrometer space, and all
-are staged in one scene, finest on top.
+are staged in one scene, finest on top. What an image was recorded with and how is said of
+its dataset (:mod:`vsi_recording`).
 
 Only what has been seen is read: 8-bit, RGB, JPEG-tiled, no z/channel/time coordinate.
 Anything else (a cellSens label blob, a 16-bit fluorescence ETS) is refused.
@@ -13,13 +14,11 @@ Anything else (a cellSens label blob, a 16-bit fluorescence ETS) is refused.
 
 from __future__ import annotations
 
-import datetime
 import glob
 import io
 import json
 import logging
 import os
-import re
 import struct
 import tempfile
 import zipfile
@@ -32,7 +31,6 @@ import xarray as xr
 from arkitekt import App, DescriptorOperator, Requires, Task, run
 from mikro import Mikro, build_pyramid, canonical, scales_from, space_3d
 from mikro.api.schema import (
-    AcquisitionWindowInput,
     ArrayDataset,
     AxisAnchorInput,
     Blending,
@@ -40,20 +38,18 @@ from mikro.api.schema import (
     File,
     LabelInput,
     OmeMetadataInput,
-    OptikitStateInput,
     PlacementValidity,
     PreferredView,
     SourceFileInput,
-    StageStateInput,
     ValueHistogramInput,
     ValueRelation,
 )
 from mikro.arkitekt.specs import EXTENSION
 from mikro.pyramid import Placement, axes_for
 
-from converter_metadata import device, devices, setting, text
 from logos import declare_logos, logo_of
 from vsi import VsiImage, read_vsi
+from vsi_recording import recorded
 
 logger = logging.getLogger(__name__)
 
@@ -524,116 +520,6 @@ def match_stacks(
     return matched
 
 
-def numbered(original: dict[str, str], key: str) -> dict[int, str]:
-    """``{n: value}`` for every ``"<key> #n"`` in `original`."""
-    found = {}
-    for name, value in original.items():
-        match = re.fullmatch(re.escape(key) + r" #(\d+)", name)
-        if match:
-            found[int(match.group(1))] = value
-    return found
-
-
-def number(value: str | None) -> float | None:
-    try:
-        return float(value) if value is not None else None
-    except ValueError:
-        return None
-
-
-def um(value: float | None) -> str | None:
-    return f"{value:g} um" if value is not None else None
-
-
-def seconds(value: float | None) -> str | None:
-    return f"{value:g} s" if value is not None else None
-
-
-def vsi_window(image: VsiImage) -> AcquisitionWindowInput | None:
-    """From the image's creation time, which cellSens stamps when the scan starts,
-    for its scanning time."""
-    start = image.acquired
-    if start is None:
-        return None
-    seconds = number(image.original.get("Scanning Time (seconds)"))
-    end = start + datetime.timedelta(seconds=seconds) if seconds else None
-    return AcquisitionWindowInput(start=start, end=end)
-
-
-def vsi_optikit(
-    file: File, vsi_name: str, image: VsiImage, everywhere: dict[str, str]
-) -> OptikitStateInput:
-    """The scanner's state for one image: the run, objective, camera, and every device
-    the VSI lists."""
-    o = image.original
-    stage = None
-    if image.origin_um is not None:
-        stage = StageStateInput(
-            y=f"{image.origin_um[0]:g} um", x=f"{image.origin_um[1]:g} um"
-        )
-
-    hardware = [
-        device(
-            name,
-            numbered(o, "Microscope Device Subtype").get(n, "device").lower(),
-            setting("manufacturer", string=text(numbered(o, "Microscope Device Manufacturer").get(n))),
-            setting("model", string=text(numbered(o, "Microscope Device Model").get(n))),
-            setting("unit-id", string=text(numbered(o, "Microscope Device Unit ID").get(n))),
-        )
-        for n, name in sorted(numbered(o, "Microscope Device Name").items())
-    ]
-
-    return OptikitStateInput(
-        stage=stage,
-        devices=devices(
-            device(
-                "acquisition",
-                "software",
-                setting("source-file", string=file.name),
-                setting("source-file-id", string=str(file.id)),
-                setting("vsi-file", string=vsi_name),
-                setting("vsi-series", number=float(image.series)),
-                setting("image-name", string=image.name),
-                setting("product", string=text(everywhere.get("Product Name #1"))),
-                setting("product-version", string=text(everywhere.get("Product Version #1"))),
-                setting("author", string=text(everywhere.get("Document Author #1"))),
-                setting("size-y", number=float(image.size[0])),
-                setting("size-x", number=float(image.size[1])),
-                setting("physical-size-y", quantity=um(image.pixel_um and image.pixel_um[0])),
-                setting("physical-size-x", quantity=um(image.pixel_um and image.pixel_um[1])),
-                setting("scanning-time", quantity=seconds(number(o.get("Scanning Time (seconds)")))),
-                setting("snapshot-count", number=number(o.get("Snapshot Count"))),
-            ),
-            device(
-                "objective",
-                "objective",
-                setting("model", string=text(image.objective)),
-                setting("magnification", number=image.magnification),
-                setting("numerical-aperture", number=image.numerical_aperture),
-                setting("working-distance", quantity=um(image.working_distance_um)),
-                setting(
-                    "tv-adapter-magnification",
-                    number=number(o.get("Microscope TV Adapter Magnification")),
-                ),
-            ),
-            device(
-                "camera",
-                "detector",
-                setting("manufacturer", string=text(image.camera_manufacturer)),
-                setting("model", string=text(image.camera_model)),
-                setting("serial-number", string=text(image.camera_serial)),
-                setting("gain", number=image.gain),
-                setting("binning", string=text(image.binning)),
-                setting(
-                    "bit-depth", number=number(o.get("Microscope Camera Actual Bit Depth"))
-                ),
-                setting("exposure-time", quantity=seconds(image.exposure_s)),
-            ),
-            *hardware,
-        ),
-    )
-
-
 @dataclass(frozen=True)
 class Converted:
     image: VsiImage
@@ -673,6 +559,7 @@ def convert_vsi_image(
             "original": image.original,
             "global": everywhere,
         }
+        how = recorded(image)
         dataset = mikro.create_array_dataset(
             data=pyramid[0],
             scales=scales_from(pyramid, "mean", placements=placements),
@@ -682,11 +569,13 @@ def convert_vsi_image(
                 CoordinateAnchorInput(
                     axis_anchors=(),
                     ome_metadata=OmeMetadataInput(metadata_string=json.dumps(record)),
-                    microscope=vsi_optikit(file, vsi_name, image, everywhere),
-                    acquisition_window=vsi_window(image),
                 ),
                 *channel_anchors(pyramid),
             ],
+            recorded_with=how.recorded_with,
+            recording=how.recording,
+            started_at=how.started_at,
+            ended_at=how.ended_at,
             source_files=[
                 SourceFileInput(
                     file=file.id,
@@ -816,7 +705,7 @@ def stage_vsi(
         "Read a zip of an Olympus cellSens .vsi and its _Image_N_ folder, and upload every "
         "image (label, overview, scans) as a pyramided RGB dataset: cropped to its true "
         "extent, calibrated, placed at its stage position in one micrometer space, with "
-        "the objective, camera and scanner state, and staged together in one scene."
+        "how it was recorded, and staged together in one scene."
     ),
     collections=["conversion"],
     logo=logo_of("convert_vsi_archive_to_datasets"),

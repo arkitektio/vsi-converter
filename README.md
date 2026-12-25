@@ -36,6 +36,29 @@ calibrated and placed at its stage position in one micrometer space. All of them
 one scene, finest on top. Only 8-bit RGB JPEG ETS files are read; anything else (a label
 blob, a 16-bit fluorescence stack) is skipped.
 
+## Recordings
+
+A dataset says once what it was recorded with and how (`vsi_recording.py`):
+
+- **`recordedWith`** is the way of the light from the sample on the stage through the objective
+  and the TV adapter to the camera, with its serial number. The scanner's model identifies the
+  whole.
+- **`recording`** is a loop over the snapshots the image was put together from, with one read of
+  the camera in it: its exposure, its gain, the gains of its three colours, the binning.
+- **`startedAt`** is the image's creation time (UTC), which cellSens stamps when the scan
+  starts, and **`endedAt`** is that plus the scanning time.
+
+Only what the file states is there:
+
+- **How the sample was lit is not said.** The `.vsi` lists every lamp, shutter, condenser and
+  filter wheel of the scanner, but not which of them stood in the light. The list is in the
+  image's record, on its anchor, with everything else the file says.
+- **Where the stage stood for each snapshot is not said** either. The file has the position of
+  the image's corner, which is where the dataset is placed.
+- **A read gives no rows and columns**, as cellSens stitched the snapshots and keeps none of them.
+- The label has no snapshot count, so its recording is a bare read of the camera: of how many
+  snapshots it was put together is not said.
+
 ## Developing
 
 ```sh
