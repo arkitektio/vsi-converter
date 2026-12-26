@@ -54,7 +54,7 @@ from vsi_recording import recorded
 logger = logging.getLogger(__name__)
 
 # The version of the app. A release is the commit tagged with it (v1.2.3).
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 app = App(
     "vsi-converter",
