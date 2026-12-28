@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.3.1 (2026-12-28)
+
+### Bug Fixes
+
+- A part without an identifier has an empty list of them
+  ([`1e8130e`](https://github.com/arkitektio/vsi-converter/commit/1e8130ee9c789b25eb21fcf6c93c33424a45c38b))
+
+
 ## v0.3.0 (2026-12-26)
 
 ### Build System
