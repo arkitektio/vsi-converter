@@ -239,7 +239,7 @@ def _camera(path: PathBuilder, image: VsiImage) -> str | None:
             manufacturer=maker,
             model=model,
             serial_number=serial,
-            identifiers=tuple(identifier(PartScope.UNIT, unit)) or None,
+            identifiers=tuple(identifier(PartScope.UNIT, unit)),
         ),
         gain=said("Camera gain"),
         binning=int(binning[1]) if binning else None,
